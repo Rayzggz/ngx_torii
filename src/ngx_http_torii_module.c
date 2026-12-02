@@ -95,6 +95,7 @@ typedef struct {
 
 static ngx_int_t ngx_http_torii_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_torii_endpoint_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_torii_header_filter(ngx_http_request_t *r);
 static ngx_int_t ngx_http_torii_done(ngx_http_request_t *r, void *data,
     ngx_int_t rc);
 static ngx_int_t ngx_http_torii_finish(ngx_http_request_t *r,
@@ -134,6 +135,9 @@ static void *ngx_http_torii_create_loc_conf(ngx_conf_t *cf);
 static char *ngx_http_torii_merge_loc_conf(ngx_conf_t *cf, void *parent,
     void *child);
 static ngx_int_t ngx_http_torii_init(ngx_conf_t *cf);
+
+
+static ngx_http_output_header_filter_pt  ngx_http_next_header_filter;
 
 
 static ngx_conf_enum_t  ngx_http_torii_on_error[] = {
@@ -381,6 +385,32 @@ ngx_http_torii_endpoint_handler(ngx_http_request_t *r)
 }
 
 
+/*
+ * nginx keeps the response of the check in a buffer of exactly the announced
+ * Content-Length.  A filter of the enclosing server that rewrites the body,
+ * such as sub_filter or SSI, clears the length only in a main request, so in
+ * the check a page that it made longer does not fit and the check fails.
+ * Without the length the buffer is of subrequest_output_buffer_size, which
+ * a check without a body, as that of a request that passes, has no need of.
+ */
+
+static ngx_int_t
+ngx_http_torii_header_filter(ngx_http_request_t *r)
+{
+    ngx_http_torii_ctx_t  *ctx;
+
+    if (r != r->main && r->headers_out.content_length_n > 0) {
+        ctx = ngx_http_get_module_ctx(r->main, ngx_http_torii_module);
+
+        if (ctx && ctx->subrequest == r) {
+            ngx_http_clear_content_length(r);
+        }
+    }
+
+    return ngx_http_next_header_filter(r);
+}
+
+
 static ngx_int_t
 ngx_http_torii_done(ngx_http_request_t *r, void *data, ngx_int_t rc)
 {
@@ -408,8 +438,11 @@ ngx_http_torii_done(ngx_http_request_t *r, void *data, ngx_int_t rc)
 
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
 
-    if (r->headers_out.content_length_n
-        > (off_t) clcf->subrequest_output_buffer_size)
+    /* the length Torii announced: that of the check itself is cleared */
+
+    if (r->upstream
+        && r->upstream->headers_in.content_length_n
+           > (off_t) clcf->subrequest_output_buffer_size)
     {
         ctx->too_big = 1;
     }
@@ -428,23 +461,30 @@ static ngx_int_t
 ngx_http_torii_finish(ngx_http_request_t *r, ngx_http_torii_loc_conf_t *tlcf,
     ngx_http_torii_ctx_t *ctx)
 {
-    off_t                len;
-    ngx_list_t          *headers;
-    ngx_uint_t           incomplete;
-    ngx_table_elt_t     *decision, *reason;
-    ngx_http_request_t  *sr;
+    ngx_list_t           *headers;
+    ngx_uint_t            incomplete;
+    ngx_table_elt_t      *decision, *reason;
+    ngx_http_request_t   *sr;
+    ngx_http_upstream_t  *u;
 
     sr = ctx->subrequest;
 
     /*
      * Torii stalled or went away in the middle of the body: nginx ends the
-     * check as if it were complete, but a part of a page is not an answer
+     * check as if it were complete, but a part of a page is not an answer.
+     *
+     * What Torii announced is compared with what was read from it, and not
+     * with the body the check ended up with: a filter that rewrites the
+     * body, such as sub_filter or SSI of the enclosing server, changes its
+     * length and in a subrequest leaves Content-Length as it was.
      */
 
-    len = sr->out ? sr->out->buf->last - sr->out->buf->pos : 0;
+    u = sr->upstream;
 
-    incomplete = sr->headers_out.content_length_n >= 0
-                 && sr->headers_out.content_length_n != len;
+    incomplete = u && u->state
+                 && u->headers_in.content_length_n >= 0
+                 && u->state->response_length
+                    != u->headers_in.content_length_n;
 
     /*
      * the headers Torii sent are read where the upstream module parsed them,
@@ -1824,6 +1864,9 @@ ngx_http_torii_init(ngx_conf_t *cf)
     }
 
     *h = ngx_http_torii_log_handler;
+
+    ngx_http_next_header_filter = ngx_http_top_header_filter;
+    ngx_http_top_header_filter = ngx_http_torii_header_filter;
 
 #if (NGX_HTTP_SSL)
 

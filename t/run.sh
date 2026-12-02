@@ -4,7 +4,8 @@
 #   NGINX_BIN=/path/to/sbin/nginx TORII_BIN=/path/to/server_torii \
 #   TORII_SRC=/path/to/server_torii-checkout bash t/run.sh
 #
-# nginx must be built with --with-debug and --with-http_v2_module. The tests of $torii_tls
+# nginx must be built with --with-debug, --with-http_v2_module and --with-http_sub_module.
+# The tests of $torii_tls
 # need --with-http_ssl_module as well and are skipped without it.
 # TORII_SRC provides the test rules and pages (tests/e2e/fixtures) and the GeoIP
 # database. Everything runs on loopback out of a temporary directory.
@@ -45,6 +46,8 @@ SEEN_PORT=$((BASE_PORT + 16)) # a Torii that records the headers of every check
 P_SEEN=$((BASE_PORT + 17))    # checks sent to it
 P_TLS=$((BASE_PORT + 18))     # the same over TLS, HTTP/1.1 and HTTP/2
 P_BROWSER=$((BASE_PORT + 19)) # TLS, with the browser integrity check of Torii switched on
+REWRITE_PORT=$((BASE_PORT + 20)) # a Torii whose pages a filter of the server rewrites
+P_REWRITE=$((BASE_PORT + 21)) # checks sent to it, in a server with sub_filter
 
 RUN=$(mktemp -d "${TMPDIR:-/tmp}/ngx-torii-t.XXXXXXXX")
 ASSERTIONS=0
@@ -177,6 +180,33 @@ while True:
 PY
 PIDS+=("$!")
 
+# A Torii that challenges every request with a page that sub_filter of the server rewrites:
+# the URI of the client request selects one that gets shorter, or longer.
+python3 - "$REWRITE_PORT" <<'PY' &
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(64)
+while True:
+    c, _ = s.accept()
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = c.recv(65535)
+        if not chunk:
+            break
+        data += chunk
+    if b"torii-uri: /grow" in data.lower():
+        body = b'PAGE-G-END'
+    else:
+        body = b'PAGE-SHRINK-ME-END'
+    c.sendall(b"HTTP/1.1 503 Service Unavailable\r\nTorii-Decision: challenge\r\n"
+              b"Content-Type: text/html\r\nConnection: close\r\n"
+              b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    c.close()
+PY
+PIDS+=("$!")
+
 # ----------------------------------------------------------------------- nginx
 # "nginx version: nginx/1.26.3" or "nginx version: openresty/1.27.1.2".
 NGINX_VERSION=$("$NGINX_BIN" -v 2>&1 | sed -n 's|^nginx version: [^/]*/\([0-9.]*\).*|\1|p')
@@ -217,6 +247,7 @@ sed 's/subrequest_output_buffer_size 64k/subrequest_output_buffer_size 1k/' \
 sed 's/torii_backend/torii_stall/; s/proxy_read_timeout 5s/proxy_read_timeout 1s/' \
     "$ROOT/conf/torii_endpoints.conf" > "$RUN/nginx/conf/torii/stall.conf"
 sed 's/torii_backend/torii_seen/' "$ROOT/conf/torii_endpoints.conf" > "$RUN/nginx/conf/torii/seen.conf"
+sed 's/torii_backend/torii_rewrite/' "$ROOT/conf/torii_endpoints.conf" > "$RUN/nginx/conf/torii/rewrite.conf"
 
 if (( HAVE_SSL )); then
     openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=torii.test \
@@ -262,6 +293,7 @@ http {
     upstream torii_dead    { server 127.0.0.1:1; }
     upstream torii_stall   { server 127.0.0.1:$STALL_PORT; }
     upstream torii_seen    { server 127.0.0.1:$SEEN_PORT; }
+    upstream torii_rewrite { server 127.0.0.1:$REWRITE_PORT; }
 
     torii_log syslog:server=unix:$LOGSOCK;
 
@@ -344,6 +376,18 @@ http {
         torii_site shop;
         torii_on_error pass;
         include torii/stall.conf;
+        location / { proxy_pass http://127.0.0.1:$P_APP; }
+    }
+
+    server {
+        listen 127.0.0.1:$P_REWRITE;
+        torii on;
+        torii_site shop;
+        # Inherited by the location of the check, like sub_filter of a server would be.
+        sub_filter 'SHRINK-ME' 'Y';
+        sub_filter 'PAGE-G-' 'PAGE-GROWN-FAR-BEYOND-ITS-LENGTH-';
+        sub_filter_once off;
+        include torii/rewrite.conf;
         location / { proxy_pass http://127.0.0.1:$P_APP; }
     }
 
@@ -493,6 +537,14 @@ assert_eq "$CODE" 503 'page larger than the buffer is no decision'
 get "$P_STALL" /neutral
 assert_eq "$CODE" 200 'incomplete response, on_error pass'
 assert_eq "$BODY" 'APP GET /neutral' 'incomplete response, on_error pass body'
+# A filter of the server that rewrites the page of Torii changes its length, which nginx does
+# not correct in the check. The page is still the answer, shorter or longer than announced.
+get "$P_REWRITE" /shrink
+assert_eq "$CODE" 503 'page made shorter by a filter'
+assert_eq "$BODY" 'PAGE-Y-END' 'page made shorter by a filter, body'
+get "$P_REWRITE" /grow
+assert_eq "$CODE" 503 'page made longer by a filter'
+assert_eq "$BODY" 'PAGE-GROWN-FAR-BEYOND-ITS-LENGTH-END' 'page made longer by a filter, body'
 # Without the endpoint location the check is refused instead of being sent to the application.
 get "$P_NOEP" /neutral
 assert_eq "$CODE" 200 'no endpoint location, on_error pass'

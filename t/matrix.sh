@@ -88,7 +88,7 @@ build() {
     add=--add-module
     (( dynamic == 0 )) || add=--add-dynamic-module
     # --with-debug: the test counts the module's debug log lines.
-    local -a args=(--prefix="$dir/prefix" --with-debug --with-http_v2_module "$add=$ROOT")
+    local -a args=(--prefix="$dir/prefix" --with-debug --with-http_v2_module --with-http_sub_module "$add=$ROOT")
     # OpenResty always has the SSL module.
     (( ssl == 0 )) || args+=(--with-http_ssl_module)
     if [[ "$flavor" == nginx ]]; then

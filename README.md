@@ -219,9 +219,17 @@ takes its place, or loses its own.
   original method in the `Torii-Method` header.
 - **Other access modules still apply.** A pass from Torii does not grant access
   by itself, also with `satisfy any`.
-- **Response size.** Torii's answer is held in memory, limited by
-  `subrequest_output_buffer_size` in `torii_endpoints.conf` (64k). A larger page
-  counts as "no decision", and so does a response that Torii does not finish.
+- **Page size.** Torii's answer is held in memory, so
+  `subrequest_output_buffer_size` in `torii_endpoints.conf` (64k) is the largest
+  page Torii can show: the CAPTCHA page and the error pages of `error_page` in
+  `torii.yml`. A larger page counts as "no decision", so with
+  `torii_on_error deny` the client gets the 503 of nginx instead of the page;
+  raise the directive for larger pages. A response that Torii does not finish
+  is "no decision" as well.
+- **Filters that rewrite the page.** `sub_filter`, SSI and the like, set in the
+  server or in `http`, are inherited by the location of the check and rewrite
+  the page of Torii there, before it is sent to the client. The page may get
+  shorter or longer; the limit above applies to the page as rewritten.
 - **Timeouts.** `torii_endpoints.conf` sets short proxy timeouts so that a slow
   Torii cannot hold client requests; `max_conns` on the upstream server bounds
   the number of concurrent checks.
@@ -249,7 +257,8 @@ NGINX_BIN=/path/to/sbin/nginx TORII_BIN=/path/to/server_torii \
 TORII_SRC=/path/to/server_torii-checkout bash t/run.sh
 ```
 
-nginx must be built with `--with-debug` and `--with-http_v2_module`; for a dynamic build
+nginx must be built with `--with-debug`, `--with-http_v2_module` and
+`--with-http_sub_module`; for a dynamic build
 also set `NGX_TORII_MODULE=/path/to/ngx_http_torii_module.so`. The tests of `$torii_tls` run
 when nginx has the SSL module and are skipped otherwise.
 
@@ -267,7 +276,8 @@ The test covers request reports (their content, delivery over a Unix socket, loc
 neither checked nor logged, an unreachable socket, and a block made by Torii's traffic analysis
 from them), checks over TCP and a Unix socket, the pages and cookies of each
 decision, HEAD and POST, keepalive, HTTP/2, `torii off`, `torii_features`,
-`torii_on_error`, an unreachable Torii, an oversized or incomplete response, internal
+`torii_on_error`, an unreachable Torii, an oversized or incomplete response, a page that a
+filter of the server makes shorter or longer, internal
 redirects, the log variables, and what the check tells Torii about the client: the header
 order, and the ClientHello of a TLS 1.2, a TLS 1.3 and an HTTP/2 client and of a handwritten
 one, also cut short at every length; and that Torii's browser integrity check refuses a client
